@@ -53,7 +53,17 @@ const PUBLISHABLE_KEY = process.env.TASKS_CLERK_PUBLISHABLE_KEY || '';
 const TTL_MS = 30 * 24 * 3600 * 1000;
 const PREFIX = 'att1';
 const STATUS_CACHE_MS = 60 * 1000;
-const NOT_ACTIVE = "You're signed up, but we don't have a payment for this account yet. AutoTasks unlocks once you've paid. After paying, come back here and click Connect.";
+const NOT_ACTIVE = "AutoTasks is $100/month. You're signed in, we just don't have a payment for you yet. Taking you to checkout. After paying, come back here and click Connect.";
+// Said by /verify to a panel that is signed in but unpaid. Old panels (2.3.7) show it and ask them to sign in
+// again, and that sign-in page sends them to checkout.
+const NOT_PAID = 'AutoTasks is $100/month now. Sign in to pay and keep using it';
+const STRIPE_LINK = process.env.TASKS_STRIPE_LINK || 'https://buy.stripe.com/dRmbJ193c0tvb2e3Rr4gg05';
+// The Stripe payment link with their email filled in; the webhook matches the payment back to them.
+const payUrl = (email, sub) => {
+  const q = new URLSearchParams({ prefilled_email: normEmail(email) });
+  if (sub) q.set('client_reference_id', sub);
+  return `${STRIPE_LINK}?${q}`;
+};
 
 function signingSecret(sessionSecret) {
   if (process.env.TASKS_SESSION_SECRET) return process.env.TASKS_SESSION_SECRET;
@@ -73,7 +83,15 @@ const isAllowedStatus = (st) => ['active', 'trialing'].includes(String(st || '')
 // payment and no Stripe. Their row is still saved (status stays 'inactive') and the owner still gets the signup
 // alert, so nothing is lost when paying starts. Set TASKS_BETA_FREE=0 in Railway to go back to paid-only; the
 // blocked list and the owner rules are unchanged either way.
-const betaFree = () => String(process.env.TASKS_BETA_FREE == null ? '1' : process.env.TASKS_BETA_FREE).trim() !== '0';
+// LAUNCH: the free beta ends on its own at TASKS_PAID_FROM (default midnight Jan 1 2027, Mountain time). From
+// then on everyone pays ($100/mo), whatever TASKS_BETA_FREE says. To move launch, set TASKS_PAID_FROM to an ISO time.
+const DEFAULT_PAID_FROM = Date.parse('2027-01-01T07:00:00Z');
+const paidFrom = () => {
+  const t = Date.parse(String(process.env.TASKS_PAID_FROM || '').trim());
+  return Number.isFinite(t) ? t : DEFAULT_PAID_FROM;
+};
+const betaFree = () => Date.now() < paidFrom()
+  && String(process.env.TASKS_BETA_FREE == null ? '1' : process.env.TASKS_BETA_FREE).trim() !== '0';
 
 function safeEqual(a, b) {
   const x = Buffer.from(String(a));
@@ -195,7 +213,7 @@ module.exports = function createTasksAuth({ sessionSecret, pool, notify }) {
     const v = verify(token);
     if (!v.valid) return v;
     try {
-      if (!(await allowed(v.session))) return { valid: false, inactive: true, error: "No payment yet. AutoTasks unlocks once you've paid" };
+      if (!(await allowed(v.session))) return { valid: false, inactive: true, error: NOT_PAID, session: v.session };
     } catch (e) {
       console.error('[tasksauth] status check failed:', e.message);
       return { valid: false, transient: true, error: 'Could not check your account. Try again in a minute' };
@@ -274,7 +292,7 @@ module.exports = function createTasksAuth({ sessionSecret, pool, notify }) {
         }
         if (!betaFree() && !isAllowedStatus(row.status) && !compList().includes(email)) {
           console.log('[tasksauth] DENIED (status ' + row.status + ') for', email);
-          return res.status(402).json({ success: false, error: NOT_ACTIVE });
+          return res.status(402).json({ success: false, inactive: true, error: NOT_ACTIVE, checkoutUrl: payUrl(email, claims.sub) });
         }
       }
       const session = { app: 'autotasks', sub: claims.sub, email, name, iat: Date.now(), exp: Date.now() + TTL_MS };
@@ -326,7 +344,6 @@ module.exports = function createTasksAuth({ sessionSecret, pool, notify }) {
   });
 
   // ---- website signup: create the login + save their info, then send them to Stripe
-  const STRIPE_LINK = process.env.TASKS_STRIPE_LINK || 'https://buy.stripe.com/dRmbJ193c0tvb2e3Rr4gg05';
   const signupHits = new Map(); // ip -> [times], a light brake on bots
   const clean = (v, max = 200) => String(v == null ? '' : v).replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, max);
   router.post('/api/tasks/signup', express.json({ limit: '16kb' }), async (req, res) => {
@@ -400,7 +417,12 @@ module.exports = function createTasksAuth({ sessionSecret, pool, notify }) {
     const token = (req.body && req.body.token) || String(req.get('authorization') || '').replace(/^Bearer\s+/i, '');
     const v = await check(token);
     if (!v.valid && v.transient) return res.status(503).json({ valid: false, transient: true, error: v.error });
-    if (!v.valid) return res.status(v.inactive ? 402 : 401).json({ valid: false, inactive: !!v.inactive, error: v.error });
+    if (v.inactive) {
+      // Signed in, not paid: the panel keeps them signed in and shows "pay to keep using it" with this link.
+      return res.status(402).json({ valid: false, inactive: true, error: v.error, price: '$100/month',
+        checkoutUrl: payUrl(v.session.email, v.session.sub), user: { email: v.session.email, name: v.session.name || '' } });
+    }
+    if (!v.valid) return res.status(401).json({ valid: false, error: v.error });
     return res.json({ valid: true, user: { email: v.session.email, name: v.session.name || '' }, expiresAt: v.session.exp });
   });
 
