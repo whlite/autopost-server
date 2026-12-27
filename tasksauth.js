@@ -56,6 +56,11 @@ const STATUS_CACHE_MS = 60 * 1000;
 const NOT_ACTIVE = "AutoTasks is $100/month. You're signed in, we just don't have a payment for you yet. Taking you to checkout. After paying, come back here and click Connect.";
 // Said by /verify to a panel that is signed in but unpaid. Old panels (2.3.7) show it and ask them to sign in
 // again, and that sign-in page sends them to checkout.
+// Someone who HAS a subscription whose card failed must fix that card, not buy a second subscription.
+const CARD_FAILED = "Your last AutoTasks payment didn't go through. Sign in to update your card";
+const hasFailedPlan = (st) => ['past_due', 'unpaid'].includes(String(st || '').toLowerCase());
+const billingUrl = () => (String(process.env.TASKS_LOGIN_ORIGIN || '').trim().replace(/\/$/, '')
+  || 'https://app.tryautopost.com') + '/tasks/billing';
 const NOT_PAID = 'AutoTasks is $100/month now. Sign in to pay and keep using it';
 const STRIPE_LINK = process.env.TASKS_STRIPE_LINK || 'https://buy.stripe.com/dRmbJ193c0tvb2e3Rr4gg05';
 // The Stripe payment link with their email filled in; the webhook matches the payment back to them.
@@ -90,7 +95,10 @@ const paidFrom = () => {
   const t = Date.parse(String(process.env.TASKS_PAID_FROM || '').trim());
   return Number.isFinite(t) ? t : DEFAULT_PAID_FROM;
 };
-const betaFree = () => Date.now() < paidFrom()
+// TASKS_PAID_TEST_EMAILS (comma list): these people are treated as if launch already happened, so the lock screen,
+// checkout and unlock can be tried for real before launch without touching anyone else. Never list the owner.
+const testList = () => String(process.env.TASKS_PAID_TEST_EMAILS || '').split(',').map(normEmail).filter(Boolean);
+const betaFree = (email) => !testList().includes(normEmail(email)) && Date.now() < paidFrom()
   && String(process.env.TASKS_BETA_FREE == null ? '1' : process.env.TASKS_BETA_FREE).trim() !== '0';
 
 function safeEqual(a, b) {
@@ -99,7 +107,7 @@ function safeEqual(a, b) {
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
-module.exports = function createTasksAuth({ sessionSecret, pool, notify }) {
+module.exports = function createTasksAuth({ sessionSecret, pool, notify, stripe }) {
   const SECRET = signingSecret(sessionSecret);
   const clerk = SECRET_KEY ? createClerkClient({ secretKey: SECRET_KEY }) : null;
   const router = express.Router();
@@ -132,7 +140,9 @@ module.exports = function createTasksAuth({ sessionSecret, pool, notify }) {
         ALTER TABLE autotasks_users ADD COLUMN IF NOT EXISTS phone TEXT;
         ALTER TABLE autotasks_users ADD COLUMN IF NOT EXISTS dealership TEXT;
         ALTER TABLE autotasks_users ADD COLUMN IF NOT EXISTS dealer_website TEXT;
-        ALTER TABLE autotasks_users ADD COLUMN IF NOT EXISTS crm TEXT;`))
+        ALTER TABLE autotasks_users ADD COLUMN IF NOT EXISTS crm TEXT;
+        ALTER TABLE autotasks_users ADD COLUMN IF NOT EXISTS sms_consent_at TIMESTAMPTZ;
+        ALTER TABLE autotasks_users ADD COLUMN IF NOT EXISTS sms_consent_phone TEXT;`))
       .catch((e) => { schemaReady = null; throw e; });
     return schemaReady;
   }
@@ -195,7 +205,7 @@ module.exports = function createTasksAuth({ sessionSecret, pool, notify }) {
   /** Is this signed-in person allowed in right now? */
   async function allowed(session) {
     if (compList().includes(normEmail(session.email))) return true;
-    if (betaFree()) return true; // free beta: signing in is enough (the blocked list was already checked in verify)
+    if (betaFree(session.email)) return true; // free beta: signing in is enough (the blocked list was already checked in verify)
     if (!pool) return false;
     const hit = statusCache.get(session.sub);
     if (hit && Date.now() - hit.at < STATUS_CACHE_MS) return hit.ok;
@@ -276,7 +286,7 @@ module.exports = function createTasksAuth({ sessionSecret, pool, notify }) {
       if (!email) return res.status(400).json({ success: false, error: 'Could not read your email. Sign in again.' });
       if (isBlocked(email)) return res.status(403).json({ success: false, error: 'This AutoTasks account is turned off.' });
       const name = [u.firstName, u.lastName].filter(Boolean).join(' ');
-      if (!pool && !compList().includes(email) && !betaFree()) {
+      if (!pool && !compList().includes(email) && !betaFree(email)) {
         return res.status(503).json({ success: false, error: 'AutoTasks accounts are unavailable. Try again in a minute.' });
       }
       if (pool) {
@@ -286,13 +296,15 @@ module.exports = function createTasksAuth({ sessionSecret, pool, notify }) {
           console.log('[tasksauth] NEW signup (inactive):', email);
           if (notify && notify.captureLead) {
             notify.captureLead({ email, name, source: 'autotasks',
-              notes: betaFree() ? 'AutoTasks FREE BETA signup (signed in with Clerk, no payment).' : `AutoTasks signup waiting. Turn on: UPDATE autotasks_users SET subscription_status='active' WHERE email='${email}';` })
+              notes: betaFree(email) ? 'AutoTasks FREE BETA signup (signed in with Clerk, no payment).' : `AutoTasks signup waiting. Turn on: UPDATE autotasks_users SET subscription_status='active' WHERE email='${email}';` })
               .catch((e) => console.error('[tasksauth] signup alert failed:', e.message));
           }
         }
-        if (!betaFree() && !isAllowedStatus(row.status) && !compList().includes(email)) {
+        if (!betaFree(email) && !isAllowedStatus(row.status) && !compList().includes(email)) {
           console.log('[tasksauth] DENIED (status ' + row.status + ') for', email);
-          return res.status(402).json({ success: false, inactive: true, error: NOT_ACTIVE, checkoutUrl: payUrl(email, claims.sub) });
+          const failed = hasFailedPlan(row.status);
+          return res.status(402).json({ success: false, inactive: true, error: failed ? CARD_FAILED + '.' : NOT_ACTIVE,
+            checkoutUrl: failed ? billingUrl() : payUrl(email, claims.sub) });
         }
       }
       const session = { app: 'autotasks', sub: claims.sub, email, name, iat: Date.now(), exp: Date.now() + TTL_MS };
@@ -333,7 +345,7 @@ module.exports = function createTasksAuth({ sessionSecret, pool, notify }) {
         // Signed in to Clerk but never signed up for AutoTasks: the signup form collects their info first.
         return res.status(404).json({ success: false, needsSignup: true, error: "We couldn't find an AutoTasks account for " + email + '. Sign up first, it takes a minute.' });
       }
-      if (!comped && !betaFree() && !isAllowedStatus(row.status || row.subscription_status)) {
+      if (!comped && !betaFree(email) && !isAllowedStatus(row.status || row.subscription_status)) {
         return res.status(402).json({ success: false, inactive: true, error: NOT_ACTIVE });
       }
       return res.json({ success: true, storeUrl: STORE_URL, user: { email, first: String(u.firstName || '') } });
@@ -384,9 +396,10 @@ module.exports = function createTasksAuth({ sessionSecret, pool, notify }) {
         console.log('[tasksauth] signup: created login for', email);
       }
       const name = [first, last].filter(Boolean).join(' ');
+      let active = false;
       if (pool) {
         await initSchema();
-        await pool.query(
+        const saved = await pool.query(
           `INSERT INTO autotasks_users (clerk_user_id, email, name, phone, dealership, dealer_website, crm, last_seen_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
            ON CONFLICT (email) DO UPDATE SET clerk_user_id = COALESCE(autotasks_users.clerk_user_id, EXCLUDED.clerk_user_id),
@@ -396,8 +409,14 @@ module.exports = function createTasksAuth({ sessionSecret, pool, notify }) {
              phone = COALESCE(NULLIF(autotasks_users.phone, ''), NULLIF(EXCLUDED.phone, '')),
              dealership = COALESCE(NULLIF(autotasks_users.dealership, ''), NULLIF(EXCLUDED.dealership, '')),
              dealer_website = COALESCE(NULLIF(autotasks_users.dealer_website, ''), NULLIF(EXCLUDED.dealer_website, '')),
-             crm = COALESCE(NULLIF(autotasks_users.crm, ''), EXCLUDED.crm), updated_at = NOW()`,
+             crm = COALESCE(NULLIF(autotasks_users.crm, ''), EXCLUDED.crm), updated_at = NOW()
+           RETURNING subscription_status`,
           [user.id, email, name, phone, dealership, website, crm]);
+        // Texting opt-in: only the checkbox sets it, and it is tied to the exact number typed next to that checkbox.
+        if (b.sms_consent === true && phone) {
+          await pool.query('UPDATE autotasks_users SET sms_consent_at = NOW(), sms_consent_phone = $2 WHERE LOWER(email) = $1', [email, phone]);
+        }
+        active = !!saved.rows[0] && isAllowedStatus(saved.rows[0].subscription_status);
       }
       if (notify && notify.captureLead) {
         notify.captureLead({ email, name, phone, dealership, dealer_website: website, source: 'autotasks',
@@ -405,12 +424,64 @@ module.exports = function createTasksAuth({ sessionSecret, pool, notify }) {
           .catch((e) => console.error('[tasksauth] signup alert failed:', e.message));
       }
       const q = new URLSearchParams({ prefilled_email: email, client_reference_id: user.id });
-      return res.json({ success: true, checkoutUrl: `${STRIPE_LINK}?${q}` });
+      return res.json({ success: true, active, checkoutUrl: `${STRIPE_LINK}?${q}` });
     } catch (e) {
       const msg = (e && e.errors && e.errors[0] && (e.errors[0].longMessage || e.errors[0].message)) || e.message;
       console.error('[tasksauth] signup error:', msg);
       return res.status(500).json({ success: false, error: 'We couldn\'t create your login. Try again, or email tryautopost@gmail.com.' });
     }
+  });
+
+  // ---- Manage or cancel: Stripe's own billing page (update card, invoices, cancel at the end of the paid month).
+  // The settings are created once through the API and found again by their metadata, so nothing has to be switched
+  // on in the Stripe dashboard and AutoPost's own portal settings are never touched.
+  let portalConfig = null;
+  async function portalConfigId() {
+    if (portalConfig) return portalConfig;
+    const list = await stripe.billingPortal.configurations.list({ active: true, limit: 100 });
+    const mine = (list.data || []).find((c) => c.metadata && c.metadata.app === 'autotasks');
+    portalConfig = mine ? mine.id : (await stripe.billingPortal.configurations.create({
+      metadata: { app: 'autotasks' },
+      business_profile: { headline: 'AutoTasks', privacy_policy_url: 'https://tryautopost.com/tasks-privacy',
+        terms_of_service_url: 'https://tryautopost.com/tasks-terms' },
+      features: { subscription_cancel: { enabled: true, mode: 'at_period_end' },
+        payment_method_update: { enabled: true }, invoice_history: { enabled: true } },
+    })).id;
+    return portalConfig;
+  }
+  router.post('/api/tasks/auth/billing', express.json({ limit: '4kb' }), async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!clerk || !pool || !stripe) return res.status(503).json({ success: false, error: 'Billing is down for a minute. Try again shortly.' });
+    const jwt = String(req.get('authorization') || '').replace(/^Bearer\s+/i, '').trim();
+    if (!jwt) return res.status(401).json({ success: false, error: 'Please sign in first.' });
+    let claims;
+    try { claims = await verifyToken(jwt, { secretKey: SECRET_KEY }); } catch (e) {
+      return res.status(401).json({ success: false, error: 'Your sign-in expired. Sign in again.' });
+    }
+    try {
+      const u = await clerk.users.getUser(claims.sub);
+      const list = (u && u.emailAddresses) || [];
+      const primary = list.find((e) => e.id === u.primaryEmailAddressId) || list[0];
+      const email = normEmail(primary && primary.emailAddress);
+      await initSchema();
+      const r = await pool.query(`SELECT stripe_customer_id FROM autotasks_users
+        WHERE (clerk_user_id = $1 OR LOWER(email) = $2) AND stripe_customer_id IS NOT NULL LIMIT 1`, [claims.sub, email]);
+      if (!r.rows[0]) {
+        return res.status(404).json({ success: false, noPlan: true, error: `We don't see a paid plan for ${email}. Paid with a different email? Sign in with that one.` });
+      }
+      const s = await stripe.billingPortal.sessions.create({ customer: r.rows[0].stripe_customer_id,
+        configuration: await portalConfigId(), return_url: billingUrl() });
+      return res.json({ success: true, url: s.url });
+    } catch (e) {
+      console.error('[tasksauth] billing error:', e.message);
+      return res.status(500).json({ success: false, error: "Couldn't open billing. Email tryautopost@gmail.com and we'll sort it out." });
+    }
+  });
+  router.get('/tasks/billing', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.set('X-Robots-Tag', 'noindex');
+    res.set('X-Frame-Options', 'DENY');
+    res.sendFile(path.join(__dirname, 'public', 'tasks-billing.html'));
   });
 
   router.post('/api/tasks/auth/verify', express.json({ limit: '16kb' }), async (req, res) => {
@@ -419,6 +490,13 @@ module.exports = function createTasksAuth({ sessionSecret, pool, notify }) {
     if (!v.valid && v.transient) return res.status(503).json({ valid: false, transient: true, error: v.error });
     if (v.inactive) {
       // Signed in, not paid: the panel keeps them signed in and shows "pay to keep using it" with this link.
+      let failed = false;
+      try {
+        const r = await pool.query('SELECT subscription_status FROM autotasks_users WHERE clerk_user_id = $1 OR LOWER(email) = $2 LIMIT 1',
+          [v.session.sub, normEmail(v.session.email)]);
+        failed = !!r.rows[0] && hasFailedPlan(r.rows[0].subscription_status);
+      } catch (e) { /* fall through to the normal pay link */ }
+      if (failed) return res.status(402).json({ valid: false, inactive: true, error: CARD_FAILED, checkoutUrl: billingUrl() });
       return res.status(402).json({ valid: false, inactive: true, error: v.error, price: '$100/month',
         checkoutUrl: payUrl(v.session.email, v.session.sub), user: { email: v.session.email, name: v.session.name || '' } });
     }

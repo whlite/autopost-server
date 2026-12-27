@@ -629,7 +629,7 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
 // Anthropic SDK sends its own headers (x-api-key, anthropic-*, x-stainless-*).
 // AutoTasks sign-in: its own Clerk application (TASKS_CLERK_*), so it is mounted before AutoPost's clerkMiddleware
 // and never shares accounts or tokens with AutoPost.
-const tasksAuth = createTasksAuth({ sessionSecret: SESSION_SECRET, pool, notify });
+const tasksAuth = createTasksAuth({ sessionSecret: SESSION_SECRET, pool, notify, stripe });
 app.use(tasksAuth.router);
 app.use(createTasksAi({ apiKey: ANTHROPIC_API_KEY, verifyUser: tasksAuth.check }));
 // AutoTasks 1.4: testers on a CRM we don't support yet send a masked map of their pages (taskscapture.js).

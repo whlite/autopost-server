@@ -558,7 +558,7 @@ button:disabled{
       // 3. INACTIVE ACCOUNT — this is an account/subscription state, NOT an
       //    extension problem. Show it plainly and offer the plans link.
       // LAUNCH: signed in but not paid. Say so, then go to the Stripe checkout (their email filled in).
-      if (res.status === 402 && data.checkoutUrl && /^https:\/\/buy\.stripe\.com\//.test(data.checkoutUrl)) {
+      if (res.status === 402 && data.checkoutUrl && /^https:\/\/(buy\.stripe\.com\/|app\.tryautopost\.com\/tasks\/billing$)/.test(data.checkoutUrl)) {
         resetConnectBtn();
         setStatus(data.error || "AutoTasks is $100/month. Taking you to checkout...", "bad");
         setTimeout(function () { window.location.href = data.checkoutUrl; }, 2500);
