@@ -142,7 +142,8 @@ module.exports = function createTasksAuth({ sessionSecret, pool, notify, stripe 
         ALTER TABLE autotasks_users ADD COLUMN IF NOT EXISTS dealer_website TEXT;
         ALTER TABLE autotasks_users ADD COLUMN IF NOT EXISTS crm TEXT;
         ALTER TABLE autotasks_users ADD COLUMN IF NOT EXISTS sms_consent_at TIMESTAMPTZ;
-        ALTER TABLE autotasks_users ADD COLUMN IF NOT EXISTS sms_consent_phone TEXT;`))
+        ALTER TABLE autotasks_users ADD COLUMN IF NOT EXISTS sms_consent_phone TEXT;
+        ALTER TABLE autotasks_users ADD COLUMN IF NOT EXISTS sms_marketing_at TIMESTAMPTZ;`))
       .catch((e) => { schemaReady = null; throw e; });
     return schemaReady;
   }
@@ -412,9 +413,13 @@ module.exports = function createTasksAuth({ sessionSecret, pool, notify, stripe 
              crm = COALESCE(NULLIF(autotasks_users.crm, ''), EXCLUDED.crm), updated_at = NOW()
            RETURNING subscription_status`,
           [user.id, email, name, phone, dealership, website, crm]);
-        // Texting opt-in: only the checkbox sets it, and it is tied to the exact number typed next to that checkbox.
-        if (b.sms_consent === true && phone) {
-          await pool.query('UPDATE autotasks_users SET sms_consent_at = NOW(), sms_consent_phone = $2 WHERE LOWER(email) = $1', [email, phone]);
+        // Texting opt-ins, one per checkbox: sms_consent_at = account texts, sms_marketing_at = offers and news.
+        // Only the checkboxes set them, and they are tied to the exact number typed on that form.
+        const acct = b.sms_account === true, mkt = b.sms_marketing === true;
+        if ((acct || mkt) && phone) {
+          await pool.query(`UPDATE autotasks_users SET sms_consent_phone = $2,
+            sms_consent_at = CASE WHEN $3::boolean THEN NOW() ELSE sms_consent_at END,
+            sms_marketing_at = CASE WHEN $4::boolean THEN NOW() ELSE sms_marketing_at END WHERE LOWER(email) = $1`, [email, phone, acct, mkt]);
         }
         active = !!saved.rows[0] && isAllowedStatus(saved.rows[0].subscription_status);
       }
