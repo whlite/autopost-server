@@ -107,7 +107,7 @@ function safeEqual(a, b) {
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
-module.exports = function createTasksAuth({ sessionSecret, pool, notify, stripe }) {
+module.exports = function createTasksAuth({ sessionSecret, pool, notify, stripe, onTextOptIn }) {
   const SECRET = signingSecret(sessionSecret);
   const clerk = SECRET_KEY ? createClerkClient({ secretKey: SECRET_KEY }) : null;
   const router = express.Router();
@@ -420,6 +420,7 @@ module.exports = function createTasksAuth({ sessionSecret, pool, notify, stripe 
           await pool.query(`UPDATE autotasks_users SET sms_consent_phone = $2,
             sms_consent_at = CASE WHEN $3::boolean THEN NOW() ELSE sms_consent_at END,
             sms_marketing_at = CASE WHEN $4::boolean THEN NOW() ELSE sms_marketing_at END WHERE LOWER(email) = $1`, [email, phone, acct, mkt]);
+          if (onTextOptIn) Promise.resolve(onTextOptIn(phone)).catch((e) => console.error('[tasksauth] opt-in text failed:', e.message));
         }
         active = !!saved.rows[0] && isAllowedStatus(saved.rows[0].subscription_status);
       }
